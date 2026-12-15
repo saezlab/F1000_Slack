@@ -12,10 +12,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -27,6 +27,7 @@ jobs:
           if [ -z "${{ secrets.ZOTERO_LIBRARY_ID }}" ]; then echo "Missing ZOTERO_LIBRARY_ID"; exit 1; fi
           if [ -z "${{ secrets.SLACK_API_KEY }}" ]; then echo "Missing SLACK_API_KEY"; exit 1; fi
           if [ -z "${{ secrets.GMAIL_PASSWORD }}" ]; then echo "Missing GMAIL_PASSWORD"; exit 1; fi
+          if [ -z "${{ secrets.SLACK_IDS_URL }}" ]; then echo "Missing SLACK_IDS_URL"; exit 1; fi
         
       - name: Install dependencies
         run: |
@@ -34,13 +35,10 @@ jobs:
           pip install -r requirements.txt
 
       # Write the service account JSON to a file from the secret.
-      - name: Write Google Service Account file
-        run: echo "${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}" | base64 --decode > service_account.json
-
-      - name: Debug service_account.json file
+      - name: Write and validate Google Service Account file
         run: |
-          ls -l service_account.json
-          head -n 3 service_account.json
+          printf '%s' "${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}" | tr -d '[:space:]' | base64 --decode > service_account.json
+          python -c "import json; data = json.load(open('service_account.json')); assert data.get('type') == 'service_account', 'Expected service_account JSON'; print('Validated service account JSON for project:', data.get('project_id'))"
 
       - name: Download state file from Google Drive
         run: |
@@ -66,7 +64,9 @@ jobs:
             --service_account_file service_account.json
       
       - name: Upload bot log artifact
-        uses:  actions/upload-artifact@v4
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
           name: bot-log
           path: bot.log
+          if-no-files-found: ignore

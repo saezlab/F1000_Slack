@@ -32,7 +32,7 @@ to generate plots of the labs sciwheel usage.
 
 
 ## Some notes: 
-As of 26/07/2023 the bot uses Github Actions. The above mentioned `state.rdata` file was split: the state data is stored on [shared_drive_docs_legacy](https://drive.google.com/drive/folders/<LEGACY_DRIVE_FOLDER_ID>?usp=drive_link) as a csv file, 
+As of 26/07/2023 the bot uses Github Actions. The above mentioned `state.rdata` file was split: the state data is stored on [shared_drive_docs](https://drive.google.com/drive/folders/<YOUR_DRIVE_FOLDER_ID>) as a csv file, 
 authentication tokens are stored as github action secrets. You need admin rights to this repo to change them.  
 
 ### Slack  
@@ -47,10 +47,10 @@ authentication tokens are stored as github action secrets. You need admin rights
 
 ### Google drive  
 
-- Authentication: first we needed a google drive API key. This can be obtain by registering a Google project  on google cloud services. There are tutorials, e.g a short list of instructions are here: https://securitysenses.com/videos/obtaining-api-key-google-drive-api
-- GCP: Attila generated a f1000bot service with <maintainer-email> google account. He can add people to the project if needed, but in theory you just need to invite the bot to access a file/folder. 
-- The API key belongs to <legacy-service-account>@<gcp-project>.iam.gserviceaccount.com
-- Share with bot: If you want to access a file on google drive, make sure that this email is invited to view/edit
+- Authentication: Google Drive access uses a Google Cloud service account key stored base64-encoded in the `GOOGLE_SERVICE_ACCOUNT_JSON` GitHub Actions secret.
+- GCP project: `<YOUR_GCP_PROJECT>` (replaced the legacy `f1000bot` project).
+- Service account email: `<service-account>@<gcp-project>.iam.gserviceaccount.com`
+- Share with bot: Make sure any Google Drive state file/folder (under [shared_drive_docs](https://drive.google.com/drive/folders/<YOUR_DRIVE_FOLDER_ID>)) is shared with `<service-account>@<gcp-project>.iam.gserviceaccount.com` with Editor (or Shared Drive Contributor/Content Manager) permissions.
 
 
 # Zotero-to-Slack Bot

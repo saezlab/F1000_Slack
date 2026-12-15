@@ -2,6 +2,12 @@ name: Daily Last-Modified Zotero Bot
 
 on:
   workflow_dispatch:
+    inputs:
+      test_mode:
+        description: 'Run in test mode (do not post to Slack/email or overwrite Drive state)'
+        required: false
+        default: false
+        type: boolean
   schedule:
     # Run every weekday at 11:15 UTC, shortly after the primary bot.
     - cron: '15 11 * * 1-5'
@@ -12,10 +18,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -27,19 +33,17 @@ jobs:
           if [ -z "${{ secrets.ZOTERO_LIBRARY_ID }}" ]; then echo "Missing ZOTERO_LIBRARY_ID"; exit 1; fi
           if [ -z "${{ secrets.SLACK_API_KEY }}" ]; then echo "Missing SLACK_API_KEY"; exit 1; fi
           if [ -z "${{ secrets.GMAIL_PASSWORD }}" ]; then echo "Missing GMAIL_PASSWORD"; exit 1; fi
+          if [ -z "${{ secrets.SLACK_IDS_URL }}" ]; then echo "Missing SLACK_IDS_URL"; exit 1; fi
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Write Google Service Account file
-        run: echo "${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}" | base64 --decode > service_account.json
-
-      - name: Debug service_account.json file
+      - name: Write and validate Google Service Account file
         run: |
-          ls -l service_account.json
-          head -n 3 service_account.json
+          printf '%s' "${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}" | tr -d '[:space:]' | base64 --decode > service_account.json
+          python -c "import json; data = json.load(open('service_account.json')); assert data.get('type') == 'service_account', 'Expected service_account JSON'; print('Validated service account JSON for project:', data.get('project_id'))"
 
       - name: Download last-modified state file from Google Drive
         run: |
@@ -49,15 +53,21 @@ jobs:
 
       - name: Run the last-modified bot
         run: |
+          extra_args=()
+          if [ "${{ inputs.test_mode }}" = "true" ]; then
+            extra_args+=(--test)
+          fi
           python post_to_slack_last_modified.py \
             --file_path state_last_modified.csv \
             --zotero_api_key "${{ secrets.ZOTERO_API_KEY }}" \
             --zotero_library_id "${{ secrets.ZOTERO_LIBRARY_ID }}" \
             --slack_token "${{ secrets.SLACK_API_KEY }}" \
             --gmail_password "${{ secrets.GMAIL_PASSWORD }}" \
-            --slack_ids_url "${{ secrets.SLACK_IDS_URL }}"
+            --slack_ids_url "${{ secrets.SLACK_IDS_URL }}" \
+            "${extra_args[@]}"
 
       - name: Upload last-modified state file to Google Drive
+        if: ${{ inputs.test_mode != true && inputs.test_mode != 'true' }}
         run: |
           python upload_google_file.py \
             --file_id "${{ secrets.STATEFILE_LASTMODIFIED_FILE_ID }}" \
@@ -65,7 +75,9 @@ jobs:
             --service_account_file service_account.json
 
       - name: Upload bot log artifact
-        uses: actions/upload-artifact@v4
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
           name: bot-log-last-modified
           path: bot.log
+          if-no-files-found: ignore
