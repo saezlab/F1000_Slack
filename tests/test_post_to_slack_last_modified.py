@@ -228,5 +228,136 @@ class LogOnlyModeTests(unittest.TestCase):
         self.assertEqual(frame.rows[0]["lastDate"], "2026-04-24T12:00:00Z")
 
 
+class SlackFormattingTests(unittest.TestCase):
+    def test_format_publication_truncates_many_authors_and_formats_card(self):
+        creators = [
+            {"firstName": f"First{i}", "lastName": f"Last{i}"}
+            for i in range(1, 11)
+        ] + [{"name": "Arc Virtual Cell Team"}]
+        pub = {
+            "key": "KNR3SWDJ",
+            "data": {
+                "key": "KNR3SWDJ",
+                "itemType": "preprint",
+                "title": "Model evaluation metrics of Virtual Cell Challenge 2026",
+                "creators": creators,
+                "date": "2026-11-23",
+                "url": "https://www.biorxiv.org/content/10.64898/2026.11.17.767214v1",
+                "DOI": "",
+            },
+            "links": {
+                "alternate": {
+                    "href": "https://www.zotero.org/groups/1234567/items/KNR3SWDJ"
+                }
+            },
+            "meta": {"createdByUser": {"username": "Juliosaez"}},
+        }
+        zot = FakeZotero(
+            children={
+                "KNR3SWDJ": [
+                    {
+                        "data": {
+                            "itemType": "note",
+                            "note": "<p>6 metrics explained for the challenge</p>",
+                        }
+                    }
+                ]
+            }
+        )
+        empty_slack_df = FakeDataFrame([])
+
+        formatted = bot.format_publication(pub, zot, empty_slack_df)
+        lines = formatted.splitlines()
+
+        self.assertEqual(
+            lines[0], "> *Notes:* 6 metrics explained for the challenge"
+        )
+        self.assertEqual(
+            lines[1],
+            "*<https://www.biorxiv.org/content/10.64898/2026.11.17.767214v1|Model evaluation metrics of Virtual Cell Challenge 2026>*",
+        )
+        self.assertEqual(
+            lines[2],
+            "_First1 Last1, First2 Last2, First3 Last3, First4 Last4, ..., First8 Last8, First9 Last9, First10 Last10, Arc Virtual Cell Team_",
+        )
+        self.assertEqual(
+            lines[3],
+            "`Preprint (2026-11-23)` • Added by: *Juliosaez* • <https://www.zotero.org/groups/1234567/items/KNR3SWDJ|View in Zotero>",
+        )
+
+    def test_format_publication_omits_notes_when_empty(self):
+        pub = {
+            "key": "GDFH8TBU",
+            "data": {
+                "key": "GDFH8TBU",
+                "itemType": "journalArticle",
+                "title": "The Picasso principle for AI-assisted science",
+                "creators": [{"firstName": "Stephen R.", "lastName": "Quake"}],
+                "journalAbbreviation": "",
+                "publicationTitle": "Cell",
+                "date": "2026/12/10",
+                "url": "",
+                "DOI": "10.1016/j.cell.2026.12.001",
+            },
+            "links": {
+                "alternate": {
+                    "href": "https://www.zotero.org/groups/1234567/items/GDFH8TBU"
+                }
+            },
+            "meta": {"createdByUser": {"username": "barbarazpc"}},
+        }
+        zot = FakeZotero(children={"GDFH8TBU": []})
+        formatted = bot.format_publication(pub, zot, FakeDataFrame([]))
+
+        self.assertNotIn("No note", formatted)
+        self.assertNotIn("*Notes:*", formatted)
+        lines = formatted.splitlines()
+        self.assertEqual(
+            lines[0],
+            "*<https://doi.org/10.1016/j.cell.2026.12.001|The Picasso principle for AI-assisted science>*",
+        )
+        self.assertEqual(lines[1], "_Stephen R. Quake_")
+        self.assertEqual(
+            lines[2],
+            "`Cell (2026/12/10)` • Added by: *barbarazpc* • <https://www.zotero.org/groups/1234567/items/GDFH8TBU|View in Zotero>",
+        )
+
+    def test_post_to_slack_adds_dividers_and_disables_unfurls(self):
+        calls = []
+
+        class RecordingSlackClient:
+            def conversations_join(self, channel):
+                return {"ok": True}
+
+            def chat_postMessage(self, **kwargs):
+                calls.append(kwargs)
+                return {"ok": True}
+
+        long_pub_msg = "> *Notes:* " + ("A" * 3050) + "\n*Title*\n_Author_\n`Preprint (2026)`"
+
+        with patch.object(bot, "WebClient", return_value=RecordingSlackClient()), patch.object(
+            bot.time, "sleep", return_value=None
+        ):
+            success, failure = bot.post_to_slack(
+                "xoxb-fake", "papers_channel", "Header text", [long_pub_msg]
+            )
+
+        self.assertEqual((success, failure), (2, 0))
+        # Header has no leading divider and disables unfurls
+        self.assertFalse(calls[0]["unfurl_links"])
+        self.assertFalse(calls[0]["unfurl_media"])
+        self.assertEqual(calls[0]["blocks"][0]["type"], "section")
+
+        # Publication has leading divider, disables unfurls, and respects <= 3000 char block limit
+        self.assertFalse(calls[1]["unfurl_links"])
+        self.assertFalse(calls[1]["unfurl_media"])
+        self.assertEqual(calls[1]["blocks"][0], {"type": "divider"})
+        section_blocks = calls[1]["blocks"][1:]
+        self.assertGreaterEqual(len(section_blocks), 2)
+        for blk in section_blocks:
+            self.assertEqual(blk["type"], "section")
+            self.assertLessEqual(len(blk["text"]["text"]), 3000)
+
+
 if __name__ == "__main__":
     unittest.main()

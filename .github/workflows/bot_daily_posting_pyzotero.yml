@@ -3,23 +3,44 @@ name: Daily Posting to Slack (Python Bot)
 on:
   workflow_dispatch:
   schedule:
-    # Run every weekday at 11:00 UTC (adjust as needed)
-    - cron: '00 11 * * 1-5'
+    # Target ~13:00 Europe/Berlin on weekdays (started at :57 to avoid top-of-hour GitHub cron congestion):
+    # - 10:57 UTC = 12:57 CEST (summer time, UTC+2)
+    # - 11:57 UTC = 12:57 CET  (standard/winter time, UTC+1)
+    - cron: '57 10 * * 1-5'
+    - cron: '57 11 * * 1-5'
 
 jobs:
   bot_job:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Check Europe/Berlin DST schedule
+        id: tz_check
+        if: github.event_name == 'schedule'
+        run: |
+          berlin_offset=$(TZ=Europe/Berlin date +%z)
+          echo "Current Europe/Berlin UTC offset: $berlin_offset (triggered by cron: '${{ github.event.schedule }}')"
+          if [ "$berlin_offset" = "+0200" ] && [ "${{ github.event.schedule }}" = "57 10 * * 1-5" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [ "$berlin_offset" = "+0100" ] && [ "${{ github.event.schedule }}" = "57 11 * * 1-5" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping inactive DST cron '${{ github.event.schedule }}' for offset $berlin_offset."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.tz_check.outputs.should_run != 'false'
         uses: actions/checkout@v7
 
       - name: Set up Python
+        if: steps.tz_check.outputs.should_run != 'false'
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
       - name: Check required secrets
+        if: steps.tz_check.outputs.should_run != 'false'
         run: |
           if [ -z "${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}" ]; then echo "Missing GOOGLE_SERVICE_ACCOUNT_JSON"; exit 1; fi
           if [ -z "${{ secrets.STATEFILE_FILE_ID }}" ]; then echo "Missing STATEFILE_FILE_ID"; exit 1; fi
@@ -30,23 +51,27 @@ jobs:
           if [ -z "${{ secrets.SLACK_IDS_URL }}" ]; then echo "Missing SLACK_IDS_URL"; exit 1; fi
         
       - name: Install dependencies
+        if: steps.tz_check.outputs.should_run != 'false'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       # Write the service account JSON to a file from the secret.
       - name: Write and validate Google Service Account file
+        if: steps.tz_check.outputs.should_run != 'false'
         run: |
           printf '%s' "${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}" | tr -d '[:space:]' | base64 --decode > service_account.json
           python -c "import json; data = json.load(open('service_account.json')); assert data.get('type') == 'service_account', 'Expected service_account JSON'; print('Validated service account JSON for project:', data.get('project_id'))"
 
       - name: Download state file from Google Drive
+        if: steps.tz_check.outputs.should_run != 'false'
         run: |
           python download_google_file.py --file_id "${{ secrets.STATEFILE_FILE_ID }}" \
             --output_path state.csv \
             --service_account_file service_account.json
 
       - name: Run the Python bot
+        if: steps.tz_check.outputs.should_run != 'false'
         run: |
           python post_to_slack.py \
             --file_path state.csv \
@@ -57,6 +82,7 @@ jobs:
             --slack_ids_url "${{ secrets.SLACK_IDS_URL }}"
       
       - name: Upload state file to Google Drive
+        if: steps.tz_check.outputs.should_run != 'false'
         run: |
           python upload_google_file.py \
             --file_id "${{ secrets.STATEFILE_FILE_ID }}" \
@@ -64,7 +90,7 @@ jobs:
             --service_account_file service_account.json
       
       - name: Upload bot log artifact
-        if: always()
+        if: ${{ always() && steps.tz_check.outputs.should_run != 'false' }}
         uses: actions/upload-artifact@v7
         with:
           name: bot-log

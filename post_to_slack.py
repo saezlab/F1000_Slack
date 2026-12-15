@@ -293,70 +293,114 @@ def create_slack_header(last_date_str, new_count):
 
 
 
-def format_publication(pub, zot, slack_users_df):
-    """
-    Convert a Zotero publication JSON entry into a concise, client-friendly
-    formatted summary that includes notes, authors, and publication details.
-    The output uses emojis and Slack's link formatting.
-    """
-    data = pub.get('data', {})
+def escape_slack_mrkdwn(text):
+    """Escape &, <, and > for Slack mrkdwn text fields (do not apply to pre-formatted <@U...> mentions)."""
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
 
-    # Get processed notes (using a helper function that retrieves and cleans notes)
-    notes_str = get_publication_notes(pub, zot, slack_users_df)
-    # Remove any &nbsp; occurrences
-    notes_str = notes_str.replace('&nbsp;', ' ')
-    
-    # Process authors:
-    creators = data.get('creators', [])
+
+def format_authors_list(creators, max_authors=8, head_count=4, tail_count=4):
+    """Format Zotero creators list, truncating long author lists to first 4, ..., last 4."""
     author_names = []
     for author in creators:
-        if 'firstName' in author and 'lastName' in author:
-            author_names.append(f"{author['firstName']} {author['lastName']}")
-        elif 'name' in author:
-            author_names.append(author['name'])
-    authors_str = ", ".join(author_names)
-    
-    # Determine publication source based on item type:
-    item_type = data.get('itemType', '').lower()
-    if item_type == 'journalarticle':
-        published_in = data.get('journalAbbreviation', 'Unknown')
-    elif item_type == 'preprint':
-        published_in = 'Preprint'
+        first = str(author.get("firstName", "")).strip()
+        last = str(author.get("lastName", "")).strip()
+        full = f"{first} {last}".strip()
+        if full:
+            author_names.append(full)
+        elif str(author.get("name", "")).strip():
+            author_names.append(str(author.get("name", "")).strip())
+    if len(author_names) > max_authors:
+        author_names = author_names[:head_count] + ["..."] + author_names[-tail_count:]
+    return ", ".join(author_names)
+
+
+def format_publication(pub, zot, slack_users_df):
+    """
+    Convert a Zotero publication JSON entry into a multi-line Slack card layout
+    mirroring the HTML email summary:
+      - Quoted Notes block (omitted when there is no note)
+      - Bold clickable title
+      - Italicized author list (truncated to first 4, ..., last 4 when > 8 authors)
+      - Compact venue/date, added-by, and Zotero link line
+    """
+    data = pub.get("data", {})
+
+    # Get processed notes (with Slack <@ID> replacements)
+    notes_str = get_publication_notes(pub, zot, slack_users_df)
+    notes_str = notes_str.replace("&nbsp;", " ").strip()
+
+    # Process authors (truncated when > 8 authors, matching the email format)
+    creators = data.get("creators", [])
+    authors_str = format_authors_list(creators)
+
+    # Determine publication source based on item type
+    item_type = data.get("itemType", "").lower()
+    if item_type == "journalarticle":
+        published_in = (
+            data.get("journalAbbreviation")
+            or data.get("publicationTitle")
+            or "Unknown"
+        )
+    elif item_type == "preprint":
+        published_in = "Preprint"
     else:
-        published_in = data.get('publicationTitle', 'Unknown')
-    
-    # Get other details:
-    pub_date = data.get('date', 'Date missing')
-    url = data.get('url', '').strip()  # Remove whitespace
-    title = data.get('title', 'Title missing')
-    doi = data.get('DOI', '').strip()
-    alt_link = pub.get('links', {}).get('alternate', {}).get('href', '')
-    added_by = pub.get('meta', {}).get('createdByUser', {}).get('username', 'Unknown')
-    
-    # Determine how to format the title/link:
+        published_in = data.get("publicationTitle") or "Unknown"
+
+    # Get other details
+    pub_date = data.get("date") or "Date missing"
+    url = data.get("url", "").strip()
+    title = (data.get("title") or "Title missing").strip()
+    doi = data.get("DOI", "").strip()
+    alt_link = pub.get("links", {}).get("alternate", {}).get("href", "").strip()
+    added_by = pub.get("meta", {}).get("createdByUser", {}).get("username") or "Unknown"
+
+    safe_title = escape_slack_mrkdwn(title).replace("|", "-").replace("*", "∗")
+    article_url = ""
     if url:
-        # URL is available, use it as the clickable link.
-        title_formatted = f"<{url}|{title}.>"
+        article_url = url
+    elif doi:
+        article_url = (
+            doi if doi.startswith(("http://", "https://")) else f"https://doi.org/{doi}"
+        )
+
+    if article_url:
+        title_line = f"*<{article_url}|{safe_title}>*"
     else:
-        # URL not available; try to use DOI.
-        if doi:
-            doi_url = f"https://doi.org/{doi}"
-            title_formatted = f"<{doi_url}|{title}.>"
-        else:
-            # Neither URL nor DOI available, just bold the title.
-            title_formatted = f"*{title}*"
-    
-    # Construct the final message using Slack formatting.
-    details = (
-        f":book:{notes_str}. "  # Emoji and notes
-        f"{authors_str} "       # Authors string
-        f"{title_formatted} "    # Clickable title (or bold title)
-        f"{published_in} ({pub_date}) "  # Publication source and date
-        f"added by: {added_by}, "          # User who added the item
-        f"<{alt_link} | [view on Zotero]>"  # Link to view on Zotero
-    )
-    
-    return details
+        title_line = f"*{safe_title}*"
+
+    lines = []
+
+    if notes_str and notes_str != "No note":
+        note_lines = [line.strip() for line in notes_str.splitlines()]
+        quoted_notes = "\n".join(
+            f"> *Notes:* {line}" if idx == 0 else (f"> {line}" if line else ">")
+            for idx, line in enumerate(note_lines)
+        )
+        lines.append(quoted_notes)
+
+    lines.append(title_line)
+
+    if authors_str:
+        safe_authors = escape_slack_mrkdwn(authors_str).replace("_", " ")
+        lines.append(f"_{safe_authors}_")
+
+    safe_venue = escape_slack_mrkdwn(published_in).replace("`", "'")
+    safe_date = escape_slack_mrkdwn(pub_date).replace("`", "'")
+    safe_added_by = escape_slack_mrkdwn(added_by).replace("*", "")
+    meta_parts = [
+        f"`{safe_venue} ({safe_date})`",
+        f"Added by: *{safe_added_by}*",
+    ]
+    if alt_link:
+        meta_parts.append(f"<{alt_link}|View in Zotero>")
+    lines.append(" • ".join(meta_parts))
+
+    return "\n".join(lines)
 
 def format_publication_for_mail(pub, zot):
     """
@@ -551,10 +595,50 @@ def retry_with_backoff(func, max_retries=5, initial_delay=1):
             else:
                 raise
 
+def split_mrkdwn_for_blocks(text, max_chars=3000):
+    """Split Slack mrkdwn text into <= max_chars chunks so Block Kit sections never overflow."""
+    if len(text) <= max_chars:
+        return [text]
+
+    chunks = []
+    remaining = text
+    while remaining:
+        if len(remaining) <= max_chars:
+            chunks.append(remaining)
+            break
+        split_at = remaining.rfind("\n", 0, max_chars)
+        if split_at <= 0:
+            split_at = remaining.rfind(" ", 0, max_chars)
+        if split_at <= 0:
+            split_at = max_chars
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip("\n")
+    return [chunk for chunk in chunks if chunk]
+
+
+def build_slack_blocks(message_text, include_top_divider=True):
+    """Build Slack Block Kit blocks with an optional leading horizontal rule divider."""
+    blocks = []
+    if include_top_divider:
+        blocks.append({"type": "divider"})
+    for chunk in split_mrkdwn_for_blocks(message_text):
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": chunk,
+                },
+            }
+        )
+    return blocks
+
+
 def post_to_slack(token, channel, header_message, publication_messages):
     """
     Post a message to Slack that includes a header (with current timestamp, elapsed time, and count)
-    and then posts each publication message individually with a 0.5 second delay between posts.
+    and then posts each publication message individually with a leading horizontal divider
+    and a 0.5 second delay between posts.
 
     Returns a tuple (success_count, failure_count).
     """
@@ -577,8 +661,16 @@ def post_to_slack(token, channel, header_message, publication_messages):
             logging.error(f"Error joining channel {channel}: {e.response.get('error')}")
     
     # Post the header message first.
+    header_blocks = build_slack_blocks(header_message, include_top_divider=False)
+
     def post_header():
-        return client.chat_postMessage(channel=channel, text=header_message)
+        return client.chat_postMessage(
+            channel=channel,
+            text=header_message,
+            blocks=header_blocks,
+            unfurl_links=False,
+            unfurl_media=False,
+        )
 
     try:
         response = retry_with_backoff(post_header)
@@ -592,11 +684,19 @@ def post_to_slack(token, channel, header_message, publication_messages):
         failure_count += 1
         logging.error("Error posting header message: " + e.response.get("error"))
 
-    # Post each publication message individually with a delay
+    # Post each publication message individually with a horizontal divider and delay
     for pub_msg in publication_messages:
         time.sleep(0.5)  # Pause for 0.5 seconds between posts
+        pub_blocks = build_slack_blocks(pub_msg, include_top_divider=True)
+
         def post_message():
-            return client.chat_postMessage(channel=channel, text=pub_msg)
+            return client.chat_postMessage(
+                channel=channel,
+                text=pub_msg,
+                blocks=pub_blocks,
+                unfurl_links=False,
+                unfurl_media=False,
+            )
 
         try:
             response = retry_with_backoff(post_message)
