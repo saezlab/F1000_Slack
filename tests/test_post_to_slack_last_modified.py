@@ -359,5 +359,163 @@ class SlackFormattingTests(unittest.TestCase):
             self.assertLessEqual(len(blk["text"]["text"]), 3000)
 
 
+class DuplicateMergeFilterTests(unittest.TestCase):
+    cutoff = "2026-10-26T17:23:06Z"
+
+    @staticmethod
+    def make_paper(key, added, modified, collections=None, replaces=None):
+        relations = {"dc:replaces": replaces} if replaces is not None else {}
+        return {
+            "key": key,
+            "data": {
+                "key": key,
+                "itemType": "journalArticle",
+                "dateAdded": added,
+                "dateModified": modified,
+                "collections": collections or ["C1"],
+                "relations": relations,
+                "title": f"Paper {key}",
+            },
+        }
+
+    @staticmethod
+    def make_note(key, parent_key, added, modified, text="Note text"):
+        return {
+            "key": key,
+            "data": {
+                "key": key,
+                "itemType": "note",
+                "parentItem": parent_key,
+                "dateAdded": added,
+                "dateModified": modified,
+                "note": f"<p>{text}</p>",
+            },
+        }
+
+    def test_old_paper_merged_by_zoplicate_without_notes_is_skipped(self):
+        merged_single = self.make_paper(
+            "KL85993G",
+            added="2026-09-18T06:47:10Z",
+            modified="2026-10-27T09:29:47Z",
+            replaces="http://zotero.org/groups/1234567/items/CADAP9MA",
+        )
+        merged_multi = self.make_paper(
+            "9T5DGXKH",
+            added="2026-09-22T12:26:40Z",
+            modified="2026-10-27T09:29:45Z",
+            replaces=[
+                "http://zotero.org/groups/1234567/items/ECDJ9DFL",
+                "http://zotero.org/groups/1234567/items/UUL6DU2Q",
+            ],
+        )
+        zot = FakeZotero(collection_pages={0: [merged_single, merged_multi]})
+
+        pubs, latest = bot.fetch_new_publications(zot, "C1", self.cutoff)
+
+        self.assertEqual(pubs, [])
+        self.assertIsNone(latest)
+
+    def test_old_paper_merged_with_reparented_old_note_is_skipped(self):
+        merged_parent = self.make_paper(
+            "879NI6DR",
+            added="2026-05-27T15:24:00Z",
+            modified="2026-10-27T09:29:42Z",
+            replaces="http://zotero.org/groups/1234567/items/OLDKEY11",
+        )
+        reparented_note = self.make_note(
+            "29QX37BB",
+            parent_key="879NI6DR",
+            added="2026-05-27T15:24:24Z",
+            modified="2026-10-27T09:29:42Z",
+        )
+        zot = FakeZotero(
+            collection_pages={0: [merged_parent]},
+            note_pages={0: [reparented_note]},
+            parents={"879NI6DR": merged_parent},
+        )
+
+        pubs, latest = bot.fetch_new_publications(zot, "C1", self.cutoff)
+
+        self.assertEqual(pubs, [])
+        self.assertIsNone(latest)
+
+    def test_two_new_duplicates_both_added_after_cutoff_and_merged_are_posted_once(self):
+        merged_new = self.make_paper(
+            "NEWMERGE",
+            added="2026-10-27T08:00:00Z",
+            modified="2026-10-27T09:30:00Z",
+            replaces="http://zotero.org/groups/1234567/items/NEWDUP2",
+        )
+        zot = FakeZotero(collection_pages={0: [merged_new]})
+
+        pubs, latest = bot.fetch_new_publications(zot, "C1", self.cutoff)
+
+        self.assertEqual([p["key"] for p in pubs], ["NEWMERGE"])
+        self.assertEqual(latest, datetime.fromisoformat("2026-10-27T09:30:00+00:00"))
+
+    def test_new_note_added_to_old_merged_paper_is_still_posted(self):
+        merged_parent = self.make_paper(
+            "OLDMERGE",
+            added="2026-05-01T08:00:00Z",
+            modified="2026-10-27T09:29:42Z",
+            replaces="http://zotero.org/groups/1234567/items/OLDKEY22",
+        )
+        fresh_note = self.make_note(
+            "FRESHNOTE",
+            parent_key="OLDMERGE",
+            added="2026-10-27T09:29:45Z",
+            modified="2026-10-27T09:29:45Z",
+        )
+        zot = FakeZotero(
+            collection_pages={0: [merged_parent]},
+            note_pages={0: [fresh_note]},
+            parents={"OLDMERGE": merged_parent},
+        )
+
+        pubs, latest = bot.fetch_new_publications(zot, "C1", self.cutoff)
+
+        self.assertEqual([p["key"] for p in pubs], ["OLDMERGE"])
+        self.assertEqual(latest, datetime.fromisoformat("2026-10-27T09:29:45+00:00"))
+
+    def test_edited_existing_note_on_old_merged_paper_is_still_posted(self):
+        merged_parent = self.make_paper(
+            "OLDMERGE",
+            added="2026-05-01T08:00:00Z",
+            modified="2026-09-10T10:00:00Z",
+            replaces="http://zotero.org/groups/1234567/items/OLDKEY33",
+        )
+        edited_note = self.make_note(
+            "EDITNOTE",
+            parent_key="OLDMERGE",
+            added="2026-05-01T08:05:00Z",
+            modified="2026-10-27T11:15:00Z",
+        )
+        zot = FakeZotero(
+            note_pages={0: [edited_note]},
+            parents={"OLDMERGE": merged_parent},
+        )
+
+        pubs, latest = bot.fetch_new_publications(zot, "C1", self.cutoff)
+
+        self.assertEqual([p["key"] for p in pubs], ["OLDMERGE"])
+        self.assertEqual(latest, datetime.fromisoformat("2026-10-27T11:15:00+00:00"))
+
+    def test_identical_duplicate_child_notes_are_deduplicated_in_output(self):
+        zot = FakeZotero(
+            children={
+                "P1": [
+                    {"data": {"itemType": "note", "note": "<p>Same comment</p>"}},
+                    {"data": {"itemType": "note", "note": "<p>Same comment</p>"}},
+                    {"data": {"itemType": "note", "note": "<p>Second comment</p>"}},
+                ]
+            }
+        )
+        notes_slack = bot.get_publication_notes({"key": "P1"}, zot, FakeDataFrame([]))
+        notes_mail = bot.get_publication_notes_no_slack({"key": "P1"}, zot)
+
+        self.assertEqual(notes_slack, "Same comment\nSecond comment")
+        self.assertEqual(notes_mail, "Same comment\nSecond comment")
+
+
 if __name__ == "__main__":
     unittest.main()

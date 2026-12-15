@@ -102,12 +102,73 @@ def parse_zotero_date(date_str, context):
         return None
 
 
+MERGE_TIMESTAMP_WINDOW_SECONDS = 10
+
+
 def get_item_modified_date(item):
     """Return the best modified timestamp for a Zotero item."""
     data = item.get('data', {})
     date_str = data.get('dateModified') or data.get('dateAdded')
     item_key = item.get('key') or data.get('key', 'unknown')
     return parse_zotero_date(date_str, f"item {item_key}")
+
+
+def get_item_added_date(item):
+    """Return the parsed dateAdded timestamp for a Zotero item, or None."""
+    data = item.get('data', {})
+    date_str = data.get('dateAdded')
+    item_key = item.get('key') or data.get('key', 'unknown')
+    return parse_zotero_date(date_str, f"item {item_key} dateAdded")
+
+
+def has_replaces_relation(item):
+    """Return True if the Zotero item carries a dc:replaces merge relation."""
+    relations = item.get('data', {}).get('relations', {})
+    if not isinstance(relations, dict):
+        return False
+    replaces = (
+        relations.get('dc:replaces')
+        or relations.get('http://purl.org/dc/terms/replaces')
+    )
+    if isinstance(replaces, str):
+        return bool(replaces.strip())
+    if isinstance(replaces, (list, tuple, set)):
+        return any(str(entry).strip() for entry in replaces)
+    return bool(replaces)
+
+
+def is_merged_existing_item(item, last_date_dt):
+    """
+    Return True when a modified top-level item is a pre-existing item
+    (dateAdded <= last_date_dt) carrying a dc:replaces duplicate-merge relation.
+    """
+    if not has_replaces_relation(item):
+        return False
+    added_dt = get_item_added_date(item)
+    return bool(added_dt and added_dt <= last_date_dt)
+
+
+def is_reparented_merge_note(
+    note, parent_item, last_date_dt, window_seconds=MERGE_TIMESTAMP_WINDOW_SECONDS
+):
+    """
+    Return True when a modified child note is a pre-existing note
+    (note.dateAdded <= last_date_dt) whose modification timestamp coincides
+    with a post-cutoff duplicate merge on its parent item.
+    """
+    note_added_dt = get_item_added_date(note)
+    if not note_added_dt or note_added_dt > last_date_dt:
+        return False
+
+    if not is_merged_existing_item(parent_item, last_date_dt):
+        return False
+
+    parent_mod_dt = get_item_modified_date(parent_item)
+    note_mod_dt = get_item_modified_date(note)
+    if not parent_mod_dt or not note_mod_dt or parent_mod_dt <= last_date_dt:
+        return False
+
+    return abs((parent_mod_dt - note_mod_dt).total_seconds()) <= window_seconds
 
 
 def normalize_single_item(item_response):
@@ -221,10 +282,19 @@ def fetch_new_publications(zot, collection_id, last_date):
         logging.error(f"Error fetching modified top-level items from collection '{collection_id}': {e}")
         raise
 
+    parent_cache = {}
     for item in top_items:
         item_key = item.get('key') or item.get('data', {}).get('key')
         item_date = get_item_modified_date(item)
         if not item_key or not item_date:
+            continue
+        parent_cache[item_key] = normalize_single_item(item)
+        if is_merged_existing_item(item, last_date_dt):
+            added_dt = get_item_added_date(item)
+            logging.info(
+                f"Skipping paper {item_key} modified at {item_date.isoformat()}: "
+                f"duplicate merge of pre-existing item (dateAdded {added_dt.isoformat() if added_dt else 'unknown'})"
+            )
             continue
         modified_items_by_key[item_key] = item
         latest_change_date = max(latest_change_date, item_date) if latest_change_date else item_date
@@ -236,7 +306,6 @@ def fetch_new_publications(zot, collection_id, last_date):
         logging.error(f"Error fetching modified note items: {e}")
         raise
 
-    parent_cache = {}
     for note in modified_notes:
         note_data = note.get('data', {})
         if note_data.get('itemType') != 'note':
@@ -264,6 +333,12 @@ def fetch_new_publications(zot, collection_id, last_date):
             continue
         if not parent_in_collection(parent_item, collection_id):
             logging.info(f"Skipping modified note {note.get('key', 'unknown')} because parent {parent_key} is outside collection {collection_id}")
+            continue
+        if is_reparented_merge_note(note, parent_item, last_date_dt):
+            logging.info(
+                f"Skipping modified note {note.get('key', 'unknown')} on paper {parent_key} from {note_date.isoformat()}: "
+                f"pre-existing note reparented during duplicate merge"
+            )
             continue
 
         modified_items_by_key[parent_key] = parent_item
@@ -326,10 +401,16 @@ def get_publication_notes(pub, zot, slack_users_df):
         logging.error(f"Error fetching child items for publication {pub['key']}: {e}")
         return "No note"
     
+    seen_notes = set()
     for child in child_items:
         if child['data'].get('itemType') == 'note':
             raw_note = child['data'].get('note', '')
             clean_note = re.sub(r'<[^>]+>', '', raw_note)  # Remove HTML tags
+            dedup_key = clean_note.strip()
+            if dedup_key and dedup_key in seen_notes:
+                continue
+            if dedup_key:
+                seen_notes.add(dedup_key)
             notes.append(clean_note)
     
     notes_str = "\n".join(notes)[:3000]  # Combine and limit to 3000 characters
@@ -363,10 +444,16 @@ def get_publication_notes_no_slack(pub, zot):
         logging.error(f"Error fetching child items for publication {pub['key']}: {e}")
         return "No note"
     
+    seen_notes = set()
     for child in child_items:
         if child['data'].get('itemType') == 'note':
             raw_note = child['data'].get('note', '')
             clean_note = re.sub(r'<[^>]+>', '', raw_note)  # Remove HTML tags
+            dedup_key = clean_note.strip()
+            if dedup_key and dedup_key in seen_notes:
+                continue
+            if dedup_key:
+                seen_notes.add(dedup_key)
             notes.append(clean_note)
     
     notes_str = "\n".join(notes)[:3000]  # Combine and limit to 3000 characters
