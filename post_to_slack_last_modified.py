@@ -5,6 +5,7 @@ import time
 import logging
 import re
 import sys  # Needed to exit on error
+import unicodedata
 from fuzzywuzzy import fuzz # match slack names and zotero mentiones
 from datetime import datetime, timezone
 from pyzotero import zotero
@@ -182,12 +183,20 @@ def normalize_single_item(item_response):
     return item_response
 
 
-def fetch_modified_collection_top_items(zot, collection_id, last_date_dt, limit=100):
+def _scan_collection_top_items(zot, collection_id, last_date_dt, limit=100):
     """
     Fetch top-level collection items sorted by dateModified, stopping once a
     page reaches items that are not newer than the cutoff.
+
+    Returns:
+      - modified_items: items with modified date > last_date_dt
+      - seen_items_by_key: dict of all fetched top-level items keyed by item key
+      - complete_collection_keys: set of all item keys in the collection when the
+        entire collection fits on the first page (len(first_page) < limit), else None
     """
     modified_items = []
+    seen_items_by_key = {}
+    complete_collection_keys = None
     start = 0
 
     while True:
@@ -201,8 +210,15 @@ def fetch_modified_collection_top_items(zot, collection_id, last_date_dt, limit=
         if not items:
             break
 
+        page_keys = set()
         should_continue = True
         for item in items:
+            normalized = normalize_single_item(item)
+            item_key = normalized.get('key') or normalized.get('data', {}).get('key')
+            if item_key:
+                page_keys.add(item_key)
+                seen_items_by_key[item_key] = normalized
+
             item_date = get_item_modified_date(item)
             if not item_date:
                 continue
@@ -211,10 +227,24 @@ def fetch_modified_collection_top_items(zot, collection_id, last_date_dt, limit=
             else:
                 should_continue = False
 
+        if start == 0 and len(items) < limit:
+            complete_collection_keys = page_keys
+
         if len(items) < limit or not should_continue:
             break
         start += limit
 
+    return modified_items, seen_items_by_key, complete_collection_keys
+
+
+def fetch_modified_collection_top_items(zot, collection_id, last_date_dt, limit=100):
+    """
+    Fetch top-level collection items sorted by dateModified, stopping once a
+    page reaches items that are not newer than the cutoff.
+    """
+    modified_items, _, _ = _scan_collection_top_items(
+        zot, collection_id, last_date_dt, limit=limit
+    )
     return modified_items
 
 
@@ -260,7 +290,7 @@ def parent_in_collection(parent_item, collection_id):
     return collection_id in collections
 
 
-def fetch_new_publications(zot, collection_id, last_date):
+def fetch_new_publications(zot, collection_id, last_date, parent_cache=None):
     """
     Fetch modified publications from a specific Zotero subcollection.
     Returns a tuple of:
@@ -270,6 +300,8 @@ def fetch_new_publications(zot, collection_id, last_date):
     """
     modified_items_by_key = {}
     latest_change_date = None
+    if parent_cache is None:
+        parent_cache = {}
     try:
         last_date_dt = parse_last_date(last_date)
     except Exception as e:
@@ -277,12 +309,14 @@ def fetch_new_publications(zot, collection_id, last_date):
         raise  # abort if last_date cannot be parsed
 
     try:
-        top_items = fetch_modified_collection_top_items(zot, collection_id, last_date_dt)
+        top_items, seen_top_by_key, complete_collection_keys = _scan_collection_top_items(
+            zot, collection_id, last_date_dt
+        )
     except Exception as e:
         logging.error(f"Error fetching modified top-level items from collection '{collection_id}': {e}")
         raise
 
-    parent_cache = {}
+    parent_cache.update(seen_top_by_key)
     for item in top_items:
         item_key = item.get('key') or item.get('data', {}).get('key')
         item_date = get_item_modified_date(item)
@@ -320,6 +354,13 @@ def fetch_new_publications(zot, collection_id, last_date):
         if not note_date:
             continue
 
+        if complete_collection_keys is not None and parent_key not in complete_collection_keys:
+            logging.debug(
+                f"Skipping modified note {note.get('key', 'unknown')} because parent {parent_key} "
+                f"is not among the {len(complete_collection_keys)} items in collection {collection_id}"
+            )
+            continue
+
         if parent_key not in parent_cache:
             try:
                 parent_cache[parent_key] = normalize_single_item(zot.item(parent_key))
@@ -348,29 +389,158 @@ def fetch_new_publications(zot, collection_id, last_date):
     return list(modified_items_by_key.values()), latest_change_date
 
 # ------------------------------------------------------------------------------
-# NOTE: this function is deprecated now, because it did not work very well
-def replace_names_in_notes(notes, slack_users_df):
-    """Replace names in notes with matches from Slack users, inserting user IDs."""
-    def find_best_match(name):
-        name_cleaned = name.lstrip("@").lower()
-        best_match = None
-        highest_score = 0
-        for _, row in slack_users_df.iterrows():
-            normalized_cleaned = row["display_name_normalized"].replace(" ", "").lower()
-            score = fuzz.ratio(name_cleaned, normalized_cleaned)
-            if score > highest_score and score >= 50:  # Threshold of 50
-                highest_score = score
-                best_match = row["id"]
-        return best_match
+MENTION_PATTERN = re.compile(r"(?<![\w@])@([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-z0-9_À-ÖØ-öø-ÿ]*)")
 
+
+def fold_name_token(text):
+    """Normalize a name token by stripping accents/diacritics and non-alphanumerics."""
+    normalized = unicodedata.normalize("NFKD", str(text))
+    ascii_only = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
+
+
+def match_slack_user(mention_token, slack_users_df, pub_key="unknown"):
+    """
+    Match a Zotero @mention token against slack_users_df using tiered matching:
+      1. Exact normalized full name (e.g. @HugoHakem -> "Hugo Hakem")
+      2. Exact normalized first/given name (e.g. @Ali -> "Ali Longsurname", @MarcAntoine -> "Marc-Antoine ...")
+      3. Exact normalized other name token (e.g. @Dugourd -> "Aurelien Dugourd")
+      4. Fuzzy match on first name (>= 80 for >= 4-char tokens) or full name (>= 50)
+    Logs warnings in bot.log for unmatched, ambiguous, or low-confidence matches.
+    """
+    query = fold_name_token(mention_token)
+    if not query or slack_users_df is None:
+        return None
+
+    candidates = []
+    for _, row in slack_users_df.iterrows():
+        raw_name = row.get("display_name_normalized") if hasattr(row, "get") else row["display_name_normalized"]
+        user_id = row.get("id") if hasattr(row, "get") else row["id"]
+        if pd.isna(raw_name) or pd.isna(user_id):
+            continue
+        raw_name = str(raw_name).strip()
+        user_id = str(user_id).strip()
+        if not raw_name or not user_id:
+            continue
+
+        full_folded = fold_name_token(raw_name)
+        if not full_folded:
+            continue
+        space_parts = [p for p in raw_name.split() if p]
+        first_given_folded = fold_name_token(space_parts[0]) if space_parts else ""
+        sub_tokens = [
+            fold_name_token(part)
+            for part in re.split(r"[\s._-]+", raw_name)
+            if fold_name_token(part)
+        ]
+        candidates.append(
+            {
+                "raw_name": raw_name,
+                "id": user_id,
+                "full_folded": full_folded,
+                "first_given_folded": first_given_folded,
+                "first_sub_token": sub_tokens[0] if sub_tokens else "",
+                "sub_tokens": sub_tokens,
+            }
+        )
+
+    if not candidates:
+        return None
+
+    # Tier 1: Exact full-name match
+    exact_full = [c for c in candidates if c["full_folded"] == query]
+    if len(exact_full) == 1:
+        return exact_full[0]["id"]
+    if len(exact_full) > 1:
+        logging.warning(
+            f"Ambiguous @mention '@{mention_token}' on paper {pub_key}: multiple identical full names "
+            f"{[c['raw_name'] for c in exact_full]}; choosing <@{exact_full[0]['id']}>."
+        )
+        return exact_full[0]["id"]
+
+    # Tier 2: Exact first/given-name match (handles short names like @Ali or @Jay and @MarcAntoine)
+    exact_first = [
+        c
+        for c in candidates
+        if query in (c["first_given_folded"], c["first_sub_token"])
+    ]
+    if len(exact_first) == 1:
+        return exact_first[0]["id"]
+    if len(exact_first) > 1:
+        exact_first.sort(
+            key=lambda c: fuzz.ratio(query, c["full_folded"]), reverse=True
+        )
+        logging.warning(
+            f"Ambiguous @mention '@{mention_token}' on paper {pub_key}: matched multiple first names "
+            f"{[c['raw_name'] for c in exact_first]}; choosing '{exact_first[0]['raw_name']}' (<@{exact_first[0]['id']}>)."
+        )
+        return exact_first[0]["id"]
+
+    # Tier 3: Exact surname / middle token match (for >= 3-char queries)
+    if len(query) >= 3:
+        exact_token = [c for c in candidates if query in c["sub_tokens"]]
+        if len(exact_token) == 1:
+            return exact_token[0]["id"]
+        if len(exact_token) > 1:
+            exact_token.sort(
+                key=lambda c: fuzz.ratio(query, c["full_folded"]), reverse=True
+            )
+            logging.warning(
+                f"Ambiguous @mention '@{mention_token}' on paper {pub_key}: matched multiple name tokens "
+                f"{[c['raw_name'] for c in exact_token]}; choosing '{exact_token[0]['raw_name']}' (<@{exact_token[0]['id']}>)."
+            )
+            return exact_token[0]["id"]
+
+    # Tier 4: Fuzzy fallback (typo tolerance on first name >= 80, or full name >= 50)
+    scored = []
+    for c in candidates:
+        full_score = fuzz.ratio(query, c["full_folded"])
+        first_score = (
+            fuzz.ratio(query, c["first_given_folded"])
+            if (len(query) >= 4 and c["first_given_folded"])
+            else 0
+        )
+        first_min_threshold = 75 if len(query) >= 5 else 80
+        effective_score = max(
+            full_score,
+            first_score if first_score >= first_min_threshold else 0,
+        )
+        scored.append((effective_score, full_score, first_score, c))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    best_score, _, _, best_cand = scored[0]
+    runner_up_score = scored[1][0] if len(scored) > 1 else 0
+
+    if best_score >= 50:
+        if best_score < 75 or (runner_up_score >= 50 and (best_score - runner_up_score) < 5):
+            runner_up_info = (
+                f", runner-up '{scored[1][3]['raw_name']}' score={runner_up_score}"
+                if len(scored) > 1
+                else ""
+            )
+            logging.warning(
+                f"Low-confidence @mention '@{mention_token}' on paper {pub_key}: matched "
+                f"'{best_cand['raw_name']}' (<@{best_cand['id']}>, score={best_score}{runner_up_info})."
+            )
+        return best_cand["id"]
+
+    logging.warning(
+        f"Unmatched @mention '@{mention_token}' on paper {pub_key} "
+        f"(closest candidate: '{best_cand['raw_name']}' with score={best_score})."
+    )
+    return None
+
+
+def replace_names_in_notes(notes, slack_users_df, pub_key="unknown"):
+    """Replace @mentions in notes with Slack <@USER_ID> tags while ignoring emails/foo@bar."""
     def replacer(match):
-        name = match.group(0)
-        matched_id = find_best_match(name)
+        mention_token = match.group(1)
+        matched_id = match_slack_user(mention_token, slack_users_df, pub_key=pub_key)
         if matched_id:
             return f"<@{matched_id}>"
-        return name
+        return match.group(0)
 
-    return re.sub(r"@\w+", replacer, notes)
+    return MENTION_PATTERN.sub(replacer, notes)
 
 
 # NOTE: kept slack_users_df argument for compatibility
@@ -379,91 +549,60 @@ def replace_names_in_notes_testing(notes: str, slack_users_df=None) -> str:
     Lowercase all names in notes that start with '@'.
     The slack_users_df argument is ignored (kept for compatibility).
     """
-    return re.sub(r"@\w+", lambda m: m.group(0).lower(), notes)
+    return MENTION_PATTERN.sub(lambda m: m.group(0).lower(), notes)
+
 
 # ------------------------------------------------------------------------------
-def get_publication_notes(pub, zot, slack_users_df):
-    """
-    Retrieve and process notes for a given Zotero publication.
-    
-    - Fetches child items of the publication.
-    - Extracts those with itemType 'note'.
-    - Removes HTML tags.
-    - Limits the combined string to 3000 characters.
-    - Replaces Zotero names with Slack names.
-    
-    Returns the cleaned notes string (or "No note" if none exist).
-    """
+def fetch_publication_children(pub, zot):
+    """Fetch and cache Zotero child items on the publication dict so Slack + email reuse 1 API call."""
+    if "_cached_children" in pub:
+        return pub["_cached_children"]
+    child_items = zot.children(pub["key"])
+    pub["_cached_children"] = child_items
+    return child_items
+
+
+def extract_cleaned_notes(pub, zot):
+    """Retrieve, HTML-strip, normalize spaces, and deduplicate child notes for a Zotero publication."""
     notes = []
     try:
-        child_items = zot.children(pub['key'])
+        child_items = fetch_publication_children(pub, zot)
     except Exception as e:
         logging.error(f"Error fetching child items for publication {pub['key']}: {e}")
         return "No note"
-    
+
     seen_notes = set()
     for child in child_items:
-        if child['data'].get('itemType') == 'note':
-            raw_note = child['data'].get('note', '')
-            clean_note = re.sub(r'<[^>]+>', '', raw_note)  # Remove HTML tags
+        if child["data"].get("itemType") == "note":
+            raw_note = child["data"].get("note", "")
+            clean_note = re.sub(r"<[^>]+>", "", raw_note)
+            clean_note = clean_note.replace("&nbsp;", " ").replace("\xa0", " ")
             dedup_key = clean_note.strip()
             if dedup_key and dedup_key in seen_notes:
                 continue
             if dedup_key:
                 seen_notes.add(dedup_key)
             notes.append(clean_note)
-    
-    notes_str = "\n".join(notes)[:3000]  # Combine and limit to 3000 characters
+
+    notes_str = "\n".join(notes)[:3000]
     if not notes_str.strip():
-        notes_str = "No note"
-    else:
-        # Remove trailing newline(s)
-        notes_str = notes_str.rstrip("\n")
-    
-    # Replace Zotero names with Slack names (assuming replace_names_in_notes is defined)
-    notes_str = replace_names_in_notes(notes_str, slack_users_df)
-    return notes_str
+        return "No note"
+    return notes_str.rstrip("\n")
+
+
+def get_publication_notes(pub, zot, slack_users_df):
+    """Retrieve cleaned notes for Slack and replace @mentions with Slack <@ID> tags."""
+    notes_str = extract_cleaned_notes(pub, zot)
+    if notes_str == "No note":
+        return notes_str
+    return replace_names_in_notes(
+        notes_str, slack_users_df, pub_key=pub.get("key", "unknown")
+    )
 
 
 def get_publication_notes_no_slack(pub, zot):
-    """
-    Retrieve and process notes for a given Zotero publication.
-    
-    - Fetches child items of the publication.
-    - Extracts those with itemType 'note'.
-    - Removes HTML tags.
-    - Limits the combined string to 3000 characters.
-    - Replaces Zotero names with Slack names.
-    
-    Returns the cleaned notes string (or "No note" if none exist).
-    """
-    notes = []
-    try:
-        child_items = zot.children(pub['key'])
-    except Exception as e:
-        logging.error(f"Error fetching child items for publication {pub['key']}: {e}")
-        return "No note"
-    
-    seen_notes = set()
-    for child in child_items:
-        if child['data'].get('itemType') == 'note':
-            raw_note = child['data'].get('note', '')
-            clean_note = re.sub(r'<[^>]+>', '', raw_note)  # Remove HTML tags
-            dedup_key = clean_note.strip()
-            if dedup_key and dedup_key in seen_notes:
-                continue
-            if dedup_key:
-                seen_notes.add(dedup_key)
-            notes.append(clean_note)
-    
-    notes_str = "\n".join(notes)[:3000]  # Combine and limit to 3000 characters
-    if not notes_str.strip():
-        notes_str = "No note"
-    else:
-        # Remove trailing newline(s)
-        notes_str = notes_str.rstrip("\n")
-    
-    return notes_str
+    """Retrieve cleaned notes for email (leaving @mentions as plain text)."""
+    return extract_cleaned_notes(pub, zot)
 
 
 def create_slack_header(last_date_str, new_count):
@@ -838,6 +977,9 @@ def build_slack_blocks(message_text, include_top_divider=True):
     return blocks
 
 
+SLACK_PUBLIC_CHANNEL_ID_PATTERN = re.compile(r"^C[A-Z0-9]{6,}$")
+
+
 def post_to_slack(token, channel, header_message, publication_messages):
     """
     Post a message to Slack that includes a header (with current timestamp, elapsed time, and count)
@@ -850,19 +992,24 @@ def post_to_slack(token, channel, header_message, publication_messages):
     success_count = 0
     failure_count = 0
 
-    # Attempt to join the channel (for public channels)
-    def join_channel():
-        return client.conversations_join(channel=channel)
+    # conversations.join only accepts public channel IDs (e.g. C0123456789), not channel names.
+    if SLACK_PUBLIC_CHANNEL_ID_PATTERN.match(str(channel).strip()):
+        def join_channel():
+            return client.conversations_join(channel=channel)
 
-    try:
-        join_response = retry_with_backoff(join_channel)
-        if join_response.get("ok"):
-            logging.info(f"Joined channel {channel} successfully.")
-    except SlackApiError as e:
-        if e.response.get("error") == "already_in_channel":
-            logging.info(f"Already a member of channel {channel}.")
-        else:
-            logging.error(f"Error joining channel {channel}: {e.response.get('error')}")
+        try:
+            join_response = retry_with_backoff(join_channel)
+            if join_response.get("ok"):
+                logging.info(f"Joined channel {channel} successfully.")
+        except SlackApiError as e:
+            if e.response.get("error") == "already_in_channel":
+                logging.info(f"Already a member of channel {channel}.")
+            else:
+                logging.warning(f"Could not join channel {channel}: {e.response.get('error')}")
+    else:
+        logging.debug(
+            f"Channel '{channel}' is a channel name rather than a C... ID; skipping conversations_join."
+        )
     
     # Post the header message first.
     header_blocks = build_slack_blocks(header_message, include_top_divider=False)
@@ -945,6 +1092,92 @@ def get_slack_users_df(slack_ids_url):
     logging.info(f"Loaded slack user df with shape: {slack_users_df.shape}")
     return slack_users_df
 
+def send_update_emails(
+    sender_email,
+    app_password,
+    receiver_email_list,
+    subject,
+    plain_text,
+    html_email_content,
+    channel,
+    max_retries=3,
+    initial_delay=2,
+):
+    """
+    Send HTML + plain-text update emails over a single reused SMTP session with
+    retry/backoff so transient SMTP glitches do not crash the process mid-run.
+
+    Returns (sent_count, failure_count).
+    """
+    if not receiver_email_list:
+        return 0, 0
+
+    pending = list(receiver_email_list)
+    sent_count = 0
+
+    for attempt in range(max_retries):
+        failed_this_attempt = []
+        try:
+            with smtplib.SMTP(host="smtp.gmail.com", port=587, timeout=30) as server:
+                server.starttls()
+                server.login(sender_email, app_password)
+
+                for idx, receiver_email in enumerate(pending):
+                    masked_receiver_email = mask_email_for_logging(receiver_email)
+                    msg = MIMEMultipart("alternative")
+                    msg["From"] = sender_email
+                    msg["To"] = receiver_email
+                    msg["Subject"] = subject
+                    msg.attach(MIMEText(plain_text, "plain"))
+                    msg.attach(MIMEText(html_email_content, "html"))
+
+                    logging.info(
+                        f"Sending email for channel '{channel}' to '{masked_receiver_email}' with subject '{subject}'."
+                    )
+                    try:
+                        send_result = server.send_message(msg)
+                        if send_result:
+                            masked_send_result = {
+                                mask_email_for_logging(refused_email): refusal_details
+                                for refused_email, refusal_details in send_result.items()
+                            }
+                            logging.warning(
+                                f"Email send returned refused recipients for channel '{channel}': {masked_send_result}"
+                            )
+                            failed_this_attempt.append(receiver_email)
+                        else:
+                            sent_count += 1
+                            logging.info(
+                                f"Email sent successfully for channel '{channel}' to '{masked_receiver_email}'."
+                            )
+                    except smtplib.SMTPServerDisconnected as e:
+                        logging.warning(
+                            f"SMTP server disconnected while sending to '{masked_receiver_email}': {e}"
+                        )
+                        failed_this_attempt.extend(pending[idx:])
+                        break
+                    except Exception as e:
+                        logging.error(
+                            f"Error sending email for channel '{channel}' to '{masked_receiver_email}': {e}"
+                        )
+                        failed_this_attempt.append(receiver_email)
+        except Exception as e:
+            logging.error(
+                f"SMTP connection/login failed on attempt {attempt + 1}/{max_retries} for channel '{channel}': {e}"
+            )
+            failed_this_attempt = pending
+
+        pending = failed_this_attempt
+        if not pending:
+            break
+        if attempt < max_retries - 1:
+            delay = initial_delay * (2 ** attempt)
+            logging.warning(
+                f"Retrying {len(pending)} failed email recipient(s) for channel '{channel}' in {delay}s..."
+            )
+            time.sleep(delay)
+
+    return sent_count, len(pending)
 # ------------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(description="Shadow bot for Zotero publications modified since the last run")
@@ -1018,7 +1251,9 @@ def main():
     total_success = 0
     total_failure = 0
     total_emails_sent = 0
+    total_email_failures = 0
     updated_last_dates = []
+    shared_parent_cache = {}
 
     # Process each subcollection from the state file
     for row_position, (_, row) in enumerate(state_df.iterrows()):
@@ -1031,7 +1266,9 @@ def main():
 
         # Fetch modified publications for this subcollection
         try:
-            new_pubs, latest_change_date = fetch_new_publications(zot, subcollection_id, last_date)
+            new_pubs, latest_change_date = fetch_new_publications(
+                zot, subcollection_id, last_date, parent_cache=shared_parent_cache
+            )
         except Exception as e:
             logging.error(f"Aborting due to error in fetching publications: {e}")
             sys.exit(1)
@@ -1042,6 +1279,7 @@ def main():
 
         success_count = 0
         failure_count = 0
+        email_failure_count = 0
 
         if new_count > 0:
             header_message = create_slack_header(last_date, new_count)
@@ -1062,60 +1300,29 @@ def main():
             else:
                 success_count, failure_count = post_to_slack(args.slack_token, channel, header_message, formatted_publications)
 
-                # Compose mail
+                # Compose mail (reuses cached child notes from format_publication)
                 receiver_email_list = receiver_email_lists[row_position]
-
-                # 1) setup
                 today = datetime.now().date()
 
-                # Generate HTML for all publications
                 publications_html = "".join([format_publication_for_mail_html(pub, zot=zot) for pub in new_pubs])
                 html_email_content = create_html_email(publications_html)
-
-                # Generate plain text as fallback
                 plain_text = "----------\n".join([format_publication_for_mail(pub, zot=zot) for pub in new_pubs])
 
                 sender_email = "zotero-bot@example.com"
                 subject = f"{str(today)} Zotero Update - {channel}"
                 app_password = args.gmail_password
 
-                # 2) create and send message
-                for receiver_email in receiver_email_list:
-                    masked_receiver_email = mask_email_for_logging(receiver_email)
-                    msg = MIMEMultipart("alternative")  # Changed to "alternative" for HTML
-                    msg["From"] = sender_email
-                    msg["To"] = receiver_email
-                    msg["Subject"] = subject
-                    
-                    # Attach both plain text and HTML versions
-                    part1 = MIMEText(plain_text, "plain")
-                    part2 = MIMEText(html_email_content, "html")
-                    
-                    msg.attach(part1)
-                    msg.attach(part2)
-
-                    # 3) send the mail
-                    logging.info(
-                        f"Sending email for channel '{channel}' to '{masked_receiver_email}' with subject '{subject}'."
-                    )
-                    with smtplib.SMTP(host="smtp.gmail.com", port=587) as server:
-                        server.starttls()
-                        server.login(sender_email, app_password)
-                        send_result = server.send_message(msg)
-
-                    if send_result:
-                        masked_send_result = {
-                            mask_email_for_logging(refused_email): refusal_details
-                            for refused_email, refusal_details in send_result.items()
-                        }
-                        logging.warning(
-                            f"Email send returned refused recipients for channel '{channel}': {masked_send_result}"
-                        )
-                    else:
-                        total_emails_sent += 1
-                        logging.info(
-                            f"Email sent successfully for channel '{channel}' to '{masked_receiver_email}'."
-                        )
+                sent_count, email_failure_count = send_update_emails(
+                    sender_email=sender_email,
+                    app_password=app_password,
+                    receiver_email_list=receiver_email_list,
+                    subject=subject,
+                    plain_text=plain_text,
+                    html_email_content=html_email_content,
+                    channel=channel,
+                )
+                total_emails_sent += sent_count
+                total_email_failures += email_failure_count
         else:
             logging.info(
                 f"No new publications for subcollection '{subcollection_id}'; skipping Slack and email."
@@ -1125,8 +1332,14 @@ def main():
         total_success += success_count
         total_failure += failure_count
 
-        # Update the lastDate in the state file based on the latest detected trigger.
-        if new_pubs and latest_change_date:
+        # Only advance lastDate if Slack delivery had 0 failures for this subcollection.
+        if failure_count > 0:
+            new_last_date = last_date
+            logging.error(
+                f"Slack posting had {failure_count} failure(s) for channel '{channel}'; "
+                f"preserving previous lastDate {last_date} so missed publications can retry."
+            )
+        elif new_pubs and latest_change_date:
             new_last_date = latest_change_date.isoformat()
             if new_last_date.endswith("+00:00"):
                 new_last_date = new_last_date.replace("+00:00", "Z")
@@ -1142,6 +1355,7 @@ def main():
         f"Total Slack messages sent: {total_success}",
         f"Total emails sent: {total_emails_sent}",
         f"Total Slack posting failures: {total_failure}",
+        f"Total email sending failures: {total_email_failures}",
     ]
     for summary_message in summary_messages:
         logging.info(summary_message)
@@ -1161,6 +1375,13 @@ def main():
     else:
         logging.info("Test mode enabled; state file not updated.")
         print("Test mode: state file not updated.")
+
+    if total_failure > 0 or total_email_failures > 0:
+        logging.error(
+            f"Exiting with error status due to delivery failures "
+            f"(slack_failures={total_failure}, email_failures={total_email_failures})."
+        )
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

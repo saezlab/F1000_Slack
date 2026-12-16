@@ -15,24 +15,70 @@ on:
     - cron: '57 10 * * 1-5'
     - cron: '57 11 * * 1-5'
 
+concurrency:
+  group: daily-last-modified-zotero-bot
+  cancel-in-progress: false
+
 jobs:
   bot_job:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check Europe/Berlin DST schedule
+      - name: Check Europe/Berlin DST schedule and recent dispatch runs
         id: tz_check
         if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           berlin_offset=$(TZ=Europe/Berlin date +%z)
           echo "Current Europe/Berlin UTC offset: $berlin_offset (triggered by cron: '${{ github.event.schedule }}')"
           if [ "$berlin_offset" = "+0200" ] && [ "${{ github.event.schedule }}" = "57 10 * * 1-5" ]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            dst_match="true"
           elif [ "$berlin_offset" = "+0100" ] && [ "${{ github.event.schedule }}" = "57 11 * * 1-5" ]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            dst_match="true"
           else
             echo "Skipping inactive DST cron '${{ github.event.schedule }}' for offset $berlin_offset."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # If an external scheduler (e.g. Google Apps Script) already ran workflow_dispatch
+          # within the last 22.5 hours, skip this delayed native GitHub cron fallback.
+          recent_dispatch=$(python3 - <<'PY'
+          import json, os, urllib.request
+          from datetime import datetime, timezone
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          run_id = str(os.environ.get("GITHUB_RUN_ID", ""))
+          token = os.environ.get("GH_TOKEN", "")
+          url = f"https://api.github.com/repos/{repo}/actions/workflows/bot_daily_posting_pyzotero_last_modified.yml/runs?event=workflow_dispatch&status=completed&per_page=10"
+          req = urllib.request.Request(url, headers={
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+          })
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  runs = json.loads(resp.read().decode("utf-8")).get("workflow_runs", [])
+              now = datetime.now(timezone.utc)
+              for r in runs:
+                  if str(r.get("id")) == run_id or r.get("conclusion") != "success":
+                      continue
+                  ts = r.get("updated_at") or r.get("created_at")
+                  if not ts:
+                      continue
+                  age_seconds = (now - datetime.fromisoformat(ts.replace("Z", "+00:00"))).total_seconds()
+                  if 0 <= age_seconds <= 81000:
+                      print(f"{r.get('id')} ({age_seconds / 3600:.1f}h ago)")
+                      break
+          except Exception:
+              pass
+          PY
+          )
+          if [ -n "$recent_dispatch" ]; then
+            echo "Skipping delayed native schedule fallback because workflow_dispatch run $recent_dispatch already succeeded."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout repository
@@ -69,11 +115,13 @@ jobs:
           python -c "import json; data = json.load(open('service_account.json')); assert data.get('type') == 'service_account', 'Expected service_account JSON'; print('Validated service account JSON for project:', data.get('project_id'))"
 
       - name: Download last-modified state file from Google Drive
+        id: download_state
         if: steps.tz_check.outputs.should_run != 'false'
         run: |
           python download_google_file.py --file_id "${{ secrets.STATEFILE_LASTMODIFIED_FILE_ID }}" \
             --output_path state_last_modified.csv \
             --service_account_file service_account.json
+          cp state_last_modified.csv state_last_modified.csv.orig
 
       - name: Run the last-modified bot
         if: steps.tz_check.outputs.should_run != 'false'
@@ -92,12 +140,16 @@ jobs:
             "${extra_args[@]}"
 
       - name: Upload last-modified state file to Google Drive
-        if: ${{ steps.tz_check.outputs.should_run != 'false' && inputs.test_mode != true && inputs.test_mode != 'true' }}
+        if: ${{ always() && steps.tz_check.outputs.should_run != 'false' && steps.download_state.outcome == 'success' && inputs.test_mode != true && inputs.test_mode != 'true' }}
         run: |
-          python upload_google_file.py \
-            --file_id "${{ secrets.STATEFILE_LASTMODIFIED_FILE_ID }}" \
-            --input_path state_last_modified.csv \
-            --service_account_file service_account.json
+          if cmp -s state_last_modified.csv state_last_modified.csv.orig; then
+            echo "State file unchanged; skipping Google Drive upload."
+          else
+            python upload_google_file.py \
+              --file_id "${{ secrets.STATEFILE_LASTMODIFIED_FILE_ID }}" \
+              --input_path state_last_modified.csv \
+              --service_account_file service_account.json
+          fi
 
       - name: Upload bot log artifact
         if: ${{ always() && steps.tz_check.outputs.should_run != 'false' }}

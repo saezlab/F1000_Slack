@@ -192,20 +192,60 @@ python upload_google_file.py --file_id YOUR_STATEFILE_FILE_ID --input_path state
 ```
 
 ## GitHub Actions Pipeline
-The automated pipeline is defined in the file:
-`.github/workflows/bot_daily_posting_pyzotero.yml`
+The active automated pipeline is defined in:
+`.github/workflows/bot_daily_posting_pyzotero_last_modified.yml`
 
 The workflow performs the following steps:
 
-1. Checks out the repository.
-2. Sets up Python and installs dependencies.
-3. Writes the decoded service account JSON file.
-4. Downloads the state file from Google Drive.
-5. Runs the bot to post to Slack.
-6. Uploads the updated state file back to Google Drive.
-7. Uploads the log file (optional) as an artifact for troubleshooting.
+1. Checks the `Europe/Berlin` DST offset (`+0100` CET / `+0200` CEST) and skips delayed native cron runs if a `workflow_dispatch` run already succeeded within the last 22.5 hours.
+2. Checks out the repository, sets up Python 3.11, and installs dependencies.
+3. Decodes and validates the Google Cloud service account JSON file.
+4. Downloads `state_pybot_updated.csv` from Google Drive (`shared_drive_docs/F1000_bot`).
+5. Queries Zotero for newly added/modified papers or notes (ignoring Zoplicate duplicate-merge timestamp bumps) and posts updates to Slack and email.
+6. Uploads the updated state CSV back to Google Drive if `lastDate` changed.
+7. Always uploads `bot.log` as an artifact for troubleshooting.
 
-The workflow is scheduled to run on weekdays at the configured time and can also be manually triggered.
+### Exact 13:00 Europe/Berlin Scheduling (Google Apps Script)
+Because GitHub Actions' native `schedule:` queue on public repositories can delay cron runs by several hours, you can trigger `workflow_dispatch` at **12:58 Europe/Berlin** every weekday using a lightweight Google Apps Script (the workflow's native `schedule:` remains in place as an automatic fallback and skips itself whenever the dispatch already ran):
+
+1. Create a fine-grained GitHub Personal Access Token scoped **only** to `saezlab/F1000_Slack` with repository permission **`Actions: Read and write`**.
+2. Create a new project at [script.google.com](https://script.google.com), set the project timezone in **Project Settings** to `(GMT+01:00) Central European Time - Berlin` (`Europe/Berlin`), and add a Script Property `GITHUB_TOKEN` with your fine-grained PAT.
+3. Paste the script below and run `installWeekdayTrigger` once:
+
+```javascript
+function triggerZoteroSlackBot() {
+  const day = new Date().getDay(); // 0 = Sun, 6 = Sat (in project timezone Europe/Berlin)
+  if (day === 0 || day === 6) return;
+
+  const token = PropertiesService.getScriptProperties().getProperty("GITHUB_TOKEN");
+  const url = "https://api.github.com/repos/saezlab/F1000_Slack/actions/workflows/bot_daily_posting_pyzotero_last_modified.yml/dispatches";
+  const resp = UrlFetchApp.fetch(url, {
+    method: "post",
+    contentType: "application/json",
+    headers: {
+      Authorization: "Bearer " + token,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+    payload: JSON.stringify({ ref: "master" }),
+    muteHttpExceptions: true,
+  });
+  if (resp.getResponseCode() !== 204) {
+    throw new Error("GitHub dispatch failed (" + resp.getResponseCode() + "): " + resp.getContentText());
+  }
+}
+
+function installWeekdayTrigger() {
+  ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger("triggerZoteroSlackBot")
+    .timeBased()
+    .atHour(12)
+    .nearMinute(58)
+    .everyDays(1)
+    .inTimezone("Europe/Berlin")
+    .create();
+}
+```
 
 ## Slack Message Format
 Each Slack message includes:

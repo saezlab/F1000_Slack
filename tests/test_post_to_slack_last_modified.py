@@ -14,8 +14,12 @@ def install_dependency_stubs():
     pandas_stub.read_csv = lambda *args, **kwargs: None
     sys.modules.setdefault("pandas", pandas_stub)
 
+    from difflib import SequenceMatcher
+
     fuzzywuzzy_stub = types.ModuleType("fuzzywuzzy")
-    fuzzywuzzy_stub.fuzz = types.SimpleNamespace(ratio=lambda left, right: 0)
+    fuzzywuzzy_stub.fuzz = types.SimpleNamespace(
+        ratio=lambda left, right: int(round(100 * SequenceMatcher(None, left, right).ratio()))
+    )
     sys.modules.setdefault("fuzzywuzzy", fuzzywuzzy_stub)
 
     pyzotero_stub = types.ModuleType("pyzotero")
@@ -515,6 +519,202 @@ class DuplicateMergeFilterTests(unittest.TestCase):
 
         self.assertEqual(notes_slack, "Same comment\nSecond comment")
         self.assertEqual(notes_mail, "Same comment\nSecond comment")
+
+
+class WorkflowOptimizationTests(unittest.TestCase):
+    def test_tiered_mention_matching_handles_short_names_accents_nbsp_and_emails(self):
+        users_df = FakeDataFrame(
+            [
+                {"display_name_normalized": "Ali Verylongsurname", "id": "U_ALI"},
+                {"display_name_normalized": "Jay Extremelylonglastname", "id": "U_JAY"},
+                {"display_name_normalized": "Marc-Antoine Example", "id": "U_MA"},
+                {"display_name_normalized": "Aurélien Dugourd", "id": "U_AUR"},
+                {"display_name_normalized": "Thaddeus Researcher", "id": "U_THAD"},
+            ]
+        )
+        zot = FakeZotero(
+            children={
+                "P1": [
+                    {
+                        "data": {
+                            "itemType": "note",
+                            "note": (
+                                "<p>Check this @Ali, (@Jay), &nbsp;@Thaddeus, @MarcAntoine, "
+                                "and typo @Aurelein! Leave Graphs@EBI and user@ebi.ac.uk and @Nobody alone.</p>"
+                            ),
+                        }
+                    }
+                ]
+            }
+        )
+
+        result = bot.get_publication_notes({"key": "P1"}, zot, users_df)
+        self.assertIn("<@U_ALI>", result)
+        self.assertIn("(<@U_JAY>)", result)
+        self.assertIn("<@U_THAD>", result)
+        self.assertIn("<@U_MA>", result)
+        self.assertIn("<@U_AUR>", result)
+        self.assertIn("Graphs@EBI", result)
+        self.assertIn("user@ebi.ac.uk", result)
+        self.assertIn("@Nobody", result)
+
+    def test_children_are_fetched_only_once_across_slack_and_email_formatters(self):
+        pub = {
+            "key": "P_CACHE",
+            "data": {
+                "key": "P_CACHE",
+                "itemType": "preprint",
+                "title": "Cached paper",
+                "creators": [{"firstName": "Jane", "lastName": "Doe"}],
+                "date": "2026-12-16",
+                "url": "https://arxiv.org/abs/2612.00001",
+            },
+            "links": {"alternate": {"href": "https://zotero.org/items/P_CACHE"}},
+            "meta": {"createdByUser": {"username": "tester"}},
+        }
+        calls = []
+
+        class CountingZotero(FakeZotero):
+            def children(self, item_key):
+                calls.append(item_key)
+                return [{"data": {"itemType": "note", "note": "<p>Cached note</p>"}}]
+
+        zot = CountingZotero()
+        bot.format_publication(pub, zot, FakeDataFrame([]))
+        bot.format_publication_for_mail_html(pub, zot)
+        bot.format_publication_for_mail(pub, zot)
+
+        self.assertEqual(calls, ["P_CACHE"])
+
+    def test_small_collection_skips_out_of_collection_note_parent_lookups(self):
+        in_coll_paper = paper("IN_COLL", "2026-01-01T00:00:00Z", ["SMALL_COLL"])
+        unrelated_note = note("N_OUT", "OUTSIDE_PARENT", "2026-12-16T10:00:00Z")
+
+        class StrictParentZotero(FakeZotero):
+            def item(self, item_key):
+                raise AssertionError(
+                    f"zot.item({item_key}) should not be called for small single-page collections"
+                )
+
+        zot = StrictParentZotero(
+            collection_pages={0: [in_coll_paper]},
+            note_pages={0: [unrelated_note]},
+        )
+
+        pubs, latest = bot.fetch_new_publications(
+            zot, "SMALL_COLL", "2026-12-01T00:00:00Z"
+        )
+        self.assertEqual(pubs, [])
+        self.assertIsNone(latest)
+
+    def test_post_to_slack_skips_conversations_join_for_channel_names_only(self):
+        joined_channels = []
+
+        class JoinTrackingClient:
+            def conversations_join(self, channel):
+                joined_channels.append(channel)
+                return {"ok": True}
+
+            def chat_postMessage(self, **kwargs):
+                return {"ok": True}
+
+        with patch.object(bot, "WebClient", return_value=JoinTrackingClient()), patch.object(
+            bot.time, "sleep", return_value=None
+        ):
+            bot.post_to_slack("xoxb-fake", "papers_channel", "Header", ["Msg"])
+            bot.post_to_slack("xoxb-fake", "C0123456789", "Header", ["Msg"])
+
+        self.assertEqual(joined_channels, ["C0123456789"])
+
+    def test_slack_failure_preserves_last_date_and_exits_nonzero(self):
+        frame = FakeDataFrame(
+            [
+                {
+                    "subcollectionID": "C1",
+                    "lastDate": "2026-12-15T00:00:00Z",
+                    "channel": "paper_channel",
+                    "receiverMails": "person@example.com",
+                }
+            ]
+        )
+        latest = datetime.fromisoformat("2026-12-16T12:00:00+00:00")
+        pub = paper("P1", "2026-12-16T12:00:00Z", ["C1"])
+
+        with patch.object(bot, "pd", FakePandas(frame)), patch.object(
+            bot, "get_slack_users_df", return_value=FakeDataFrame([])
+        ), patch.object(bot.zotero, "Zotero", return_value=FakeZotero()), patch.object(
+            bot, "fetch_new_publications", return_value=([pub], latest)
+        ), patch.object(
+            bot, "post_to_slack", return_value=(0, 2)
+        ), patch.object(
+            bot, "send_update_emails", return_value=(1, 0)
+        ), patch.object(
+            sys,
+            "argv",
+            [
+                "post_to_slack_last_modified.py",
+                "--file_path",
+                "state_last_modified.csv",
+                "--zotero_api_key",
+                "zotero-key",
+                "--zotero_library_id",
+                "123",
+                "--slack_token",
+                "slack-token",
+                "--gmail_password",
+                "gmail-password",
+                "--slack_ids_url",
+                "slack-ids-url",
+            ],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                bot.main()
+
+        self.assertEqual(ctx.exception.code, 1)
+        # lastDate is NOT advanced when Slack delivery fails
+        self.assertEqual(frame.rows[0]["lastDate"], "2026-12-15T00:00:00Z")
+
+    def test_smtp_reuses_single_session_and_email_failure_does_not_rollback_slack_state(self):
+        smtp_connections = []
+
+        class FakeSMTP:
+            def __init__(self, *args, **kwargs):
+                smtp_connections.append(self)
+                self.sent_to = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def starttls(self):
+                pass
+
+            def login(self, user, pwd):
+                pass
+
+            def send_message(self, msg):
+                self.sent_to.append(msg["To"])
+                return {}
+
+        with patch.object(bot.smtplib, "SMTP", side_effect=FakeSMTP):
+            sent, failed = bot.send_update_emails(
+                "zotero-bot@example.com",
+                "pw",
+                ["a@example.com", "b@example.com", "c@example.com"],
+                "Subject",
+                "Plain",
+                "<p>HTML</p>",
+                "paper_channel",
+            )
+
+        self.assertEqual((sent, failed), (3, 0))
+        self.assertEqual(len(smtp_connections), 1)
+        self.assertEqual(
+            smtp_connections[0].sent_to,
+            ["a@example.com", "b@example.com", "c@example.com"],
+        )
 
 
 if __name__ == "__main__":
