@@ -45,7 +45,7 @@ jobs:
             --zotero_library_id "${{ secrets.ZOTERO_LIBRARY_ID }}" \
             --date "${{ env.CUTOFF_DATE }}" \
             --date_from "${{ env.DATE_FROM }}" \
-            --collection_id "COLL_KEY_1" \
+            --collection_id "${{ secrets.ZOTERO_CLEANUP_COLLECTION_ID }}" \
             --library_type "group"
       
       - name: Upload cleanup log artifact

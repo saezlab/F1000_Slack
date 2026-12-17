@@ -47,6 +47,7 @@ jobs:
           if [ -z "${{ secrets.ZOTERO_API_KEY }}" ]; then echo "Missing ZOTERO_API_KEY"; exit 1; fi
           if [ -z "${{ secrets.ZOTERO_LIBRARY_ID }}" ]; then echo "Missing ZOTERO_LIBRARY_ID"; exit 1; fi
           if [ -z "${{ secrets.SLACK_API_KEY }}" ]; then echo "Missing SLACK_API_KEY"; exit 1; fi
+          if [ -z "${{ secrets.GMAIL_SENDER }}" ]; then echo "Missing GMAIL_SENDER"; exit 1; fi
           if [ -z "${{ secrets.GMAIL_PASSWORD }}" ]; then echo "Missing GMAIL_PASSWORD"; exit 1; fi
           if [ -z "${{ secrets.SLACK_IDS_URL }}" ]; then echo "Missing SLACK_IDS_URL"; exit 1; fi
         
@@ -78,6 +79,7 @@ jobs:
             --zotero_api_key "${{ secrets.ZOTERO_API_KEY }}" \
             --zotero_library_id "${{ secrets.ZOTERO_LIBRARY_ID }}" \
             --slack_token "${{ secrets.SLACK_API_KEY }}" \
+            --gmail_sender "${{ secrets.GMAIL_SENDER }}" \
             --gmail_password "${{ secrets.GMAIL_PASSWORD }}" \
             --slack_ids_url "${{ secrets.SLACK_IDS_URL }}"
       

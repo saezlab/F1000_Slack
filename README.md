@@ -1,6 +1,8 @@
-# Saezlab Zotero-to-Slack & Email Bot (`F the Bot`)
+# Zotero-to-Slack & Email Bot (`F the Bot`)
 
-Automated daily bot that monitors configured subcollections in the Saezlab Zotero group library for newly added or newly annotated papers and posts formatted summaries to **Slack** and **HTML/plain-text email** (including Readwise/RSS-style email feeds).
+Automated daily bot that monitors configured subcollections in a Zotero group library for newly added or newly annotated papers and posts formatted summaries to **Slack** and **HTML/plain-text email** (including Readwise/RSS-style email feeds).
+
+> **For Saezlab maintainers:** Lab-specific links, GCP project ownership, Shared Drive file links, and the maintainer handover checklist live in the private **`Zotero-to-Slack Bot — Saezlab Handover & Internal Links`** Google Doc inside the lab's Shared Drive (`F1000_bot` folder).
 
 ---
 
@@ -9,17 +11,17 @@ Automated daily bot that monitors configured subcollections in the Saezlab Zoter
 1. **Active Workflow:** [`.github/workflows/bot_daily_posting_pyzotero_last_modified.yml`](.github/workflows/bot_daily_posting_pyzotero_last_modified.yml) (`Daily Last-Modified Zotero Bot`)
 2. **Main Bot Script:** [`post_to_slack_last_modified.py`](post_to_slack_last_modified.py)
 3. **Google Drive Helpers:** [`download_google_file.py`](download_google_file.py) and [`upload_google_file.py`](upload_google_file.py)
-4. **State File (`state_pybot_updated.csv`):** Stored on the lab's Google Shared Drive under [`shared_drive_docs/F1000_bot`](https://drive.google.com/drive/folders/<YOUR_DRIVE_FOLDER_ID>). Each row maps one Zotero subcollection to one Slack channel and a semicolon-separated list of recipient emails:
+4. **State File (CSV on Google Drive):** Stored on Google Drive (supporting both My Drive and Google Shared Drives). Each row maps one Zotero subcollection to one Slack channel and a semicolon-separated list of recipient emails:
 
    ```csv
    channel,subcollectionID,lastDate,receiverMails
-   papers_channel,COLL_KEY_1,2026-12-17T08:00:00Z,member1@ebi.ac.uk;inbox@feed.readwise.io
-   topic_channel,COLL_KEY_2,2026-11-26T10:12:30Z,member1@ebi.ac.uk
+   papers_channel,COLL_KEY_1,2026-12-17T08:00:00Z,researcher@example.org;inbox@feed.readwise.io
+   topic_channel,COLL_KEY_2,2026-11-26T10:12:30Z,researcher@example.org
    ```
 
 ### How Detection & Filtering Work
 
-On each run, for every row in `state_pybot_updated.csv`, [`post_to_slack_last_modified.py`](post_to_slack_last_modified.py):
+On each run, for every row in the state CSV, [`post_to_slack_last_modified.py`](post_to_slack_last_modified.py):
 - Queries Zotero for top-level items in `subcollectionID` with `dateModified > lastDate`, and child `note` items whose parent belongs to `subcollectionID` with `dateModified > lastDate`.
 - **Ignores Zoplicate duplicate-merge timestamp bumps:** Pre-existing papers (`dateAdded <= lastDate`) carrying a `dc:replaces` merge relation — along with pre-existing child notes (`note.dateAdded <= lastDate`) reparented in the same merge transaction (`|parent.dateModified - note.dateModified| <= 10s`) — are automatically skipped so bulk deduplication does not re-post old papers. Brand-new notes (`note.dateAdded > lastDate`) and genuine edits to existing notes on old papers are still posted.
 - **Stays quiet when there are 0 updates:** If `new_count == 0` for a subcollection, no Slack message or email is sent and Google Drive upload is skipped if no `lastDate` changed.
@@ -36,19 +38,20 @@ On each run, for every row in `state_pybot_updated.csv`, [`post_to_slack_last_mo
 
 ## Configuration & Secrets Reference
 
-All runtime credentials live in **GitHub Settings → Secrets and variables → Actions** on `saezlab/F1000_Slack`:
+All runtime credentials live in **GitHub Settings → Secrets and variables → Actions**:
 
-| Secret Name | Purpose | Where It Comes From / How to Rotate |
+| Secret Name | Purpose | How to Configure / Rotate |
 | :--- | :--- | :--- |
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | Base64-encoded JSON key for Google Drive access | GCP project **`<YOUR_GCP_PROJECT>`**, service account `<service-account>@<gcp-project>.iam.gserviceaccount.com`. Encode with `base64 < key.json \| tr -d '\n'`. Ensure [`shared_drive_docs/F1000_bot`](https://drive.google.com/drive/folders/<YOUR_DRIVE_FOLDER_ID>) is shared with this email as Editor / Contributor. |
-| `STATEFILE_LASTMODIFIED_FILE_ID` | Google Drive file ID of `state_pybot_updated.csv` | Extracted from the Drive file URL (`https://drive.google.com/file/d/<FILE_ID>/view`) inside `shared_drive_docs/F1000_bot`. |
-| `ZOTERO_API_KEY` | Read-only Zotero API key for the group library | Generated under Zotero Settings → Feeds/API with read access to the Saezlab group library. |
-| `ZOTERO_LIBRARY_ID` | Numeric Zotero group library ID | Saezlab group library ID (visible in Zotero group URLs: `zotero.org/groups/<ID>/...`). |
-| `SLACK_API_KEY` | Slack Bot User OAuth Token (`xoxb-...`) | Slack App settings (`F the Bot`) → OAuth & Permissions (scopes: `chat:write`, `channels:join`). |
-| `GMAIL_PASSWORD` | Gmail App Password for `zotero-bot@example.com` | Google Account `zotero-bot@example.com` → Security → 2-Step Verification → App passwords. |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | Base64-encoded JSON key for Google Drive access | Create a GCP service account (`<service-account>@<gcp-project>.iam.gserviceaccount.com`) with Google Drive API enabled, encode its JSON key via `base64 < key.json \| tr -d '\n'`, and share your Drive state folder/file with that email as Editor / Contributor. |
+| `STATEFILE_LASTMODIFIED_FILE_ID` | Google Drive file ID of the active state CSV | Extracted from the Drive file URL (`https://drive.google.com/file/d/<FILE_ID>/view`). |
+| `ZOTERO_API_KEY` | Read-only Zotero API key for the group library | Generated under Zotero Settings → Feeds/API with read access to the group library. |
+| `ZOTERO_LIBRARY_ID` | Numeric Zotero group library ID | Visible in Zotero group URLs (`zotero.org/groups/<ID>/...`). |
+| `SLACK_API_KEY` | Slack Bot User OAuth Token (`xoxb-...`) | Slack App settings → OAuth & Permissions (scopes: `chat:write`, `channels:join`). |
+| `GMAIL_SENDER` | Sender Gmail address used for SMTP login | Dedicated bot Gmail address (`<bot-sender>@gmail.com`). |
+| `GMAIL_PASSWORD` | Gmail App Password for `GMAIL_SENDER` | Google Account → Security → 2-Step Verification → App passwords. |
 | `SLACK_IDS_URL` | CSV export URL of the name → Slack ID sheet | Google Sheet with columns `Names` and `ID` (Slack member ID `U...`), formatted as a direct CSV export link (`/export?format=csv`). |
 
-*(Legacy/optional secrets still present in the repo: `STATEFILE_FILE_ID` for the disabled [`bot_daily_posting_pyzotero.yml`](.github/workflows/bot_daily_posting_pyzotero.yml) workflow, and `ZOTERO_WRITE_API_KEY` for [`monthly_zotero_pdf_cleanup.yml`](.github/workflows/monthly_zotero_pdf_cleanup.yml).)*
+*(Optional secrets for disabled workflows: `STATEFILE_FILE_ID` for [`bot_daily_posting_pyzotero.yml`](.github/workflows/bot_daily_posting_pyzotero.yml), and `ZOTERO_WRITE_API_KEY` + `ZOTERO_CLEANUP_COLLECTION_ID` for [`monthly_zotero_pdf_cleanup.yml`](.github/workflows/monthly_zotero_pdf_cleanup.yml).)*
 
 ---
 
@@ -59,15 +62,12 @@ GitHub Actions' built-in `schedule:` trigger on public repositories often suffer
 1. **Primary on-time trigger (Google Apps Script → `workflow_dispatch` at ~12:58 Europe/Berlin):** Starts the workflow in ~3 seconds so updates post right around **13:00 CET/CEST** Mon–Fri.
 2. **Automatic fallback (native GitHub `schedule:` in [`bot_daily_posting_pyzotero_last_modified.yml`](.github/workflows/bot_daily_posting_pyzotero_last_modified.yml)):** Has DST-aware `57 10 * * 1-5` (CEST) and `57 11 * * 1-5` (CET) crons. Whenever a `workflow_dispatch` run has already succeeded within the last `22.5` hours, the delayed native `schedule:` run skips itself in `<1s`. If the Apps Script token ever expires, the native `schedule:` fallback takes over automatically so no updates are missed.
 
-### Setting Up or Transferring the Google Apps Script Trigger
-
-If a new maintainer takes over (or when rotating the GitHub token before it expires):
+### Setting Up or Rotating the Google Apps Script Trigger
 
 1. **Create a Fine-grained GitHub PAT** at [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new):
-   - **Resource owner:** `saezlab`
-   - **Repository access:** Only select repositories → `saezlab/F1000_Slack`
+   - **Repository access:** Only select repositories → `<owner>/F1000_Slack`
    - **Repository permissions:** `Actions: Read and write` (`Metadata: Read-only` is added automatically)
-   - Click **Generate token and request access** and ask a `saezlab` organization owner to approve it at `https://github.com/organizations/saezlab/settings/personal-access-tokens-requests`.
+   - If the repository belongs to a GitHub organization that requires PAT approval, ask an organization owner to approve the pending token request.
 2. **Create/update the Google Apps Script** at [script.google.com](https://script.google.com):
    - Open **⚙️ Project Settings** → **Script Properties** → set `GITHUB_TOKEN` = `<your fine-grained PAT>`.
    - In **`< >` Editor** (`Code.gs`), paste:
@@ -116,9 +116,9 @@ If a new maintainer takes over (or when rotating the GitHub token before it expi
 ## Maintainer Runbook (Common Tasks)
 
 ### 1. Add/remove an email subscriber or add a new Zotero subcollection
-1. Open `state_pybot_updated.csv` inside [`shared_drive_docs/F1000_bot`](https://drive.google.com/drive/folders/<YOUR_DRIVE_FOLDER_ID>).
-2. Edit `receiverMails` (semicolon-separated, e.g. `alice@ebi.ac.uk;bob@ebi.ac.uk`) or add a new row:
-   - `channel`: Slack channel name (without `#`) or channel ID (`C...`). **Make sure `@F the Bot` is invited to that Slack channel (`/invite @F the Bot`)!**
+1. Open the state CSV on Google Drive.
+2. Edit `receiverMails` (semicolon-separated, e.g. `alice@example.org;bob@example.org`) or add a new row:
+   - `channel`: Slack channel name (without `#`) or channel ID (`C...`). **Make sure the Slack bot is invited to that channel (`/invite @F the Bot`)!**
    - `subcollectionID`: 8-character Zotero collection key (from the Zotero web URL: `.../collections/<KEY>`).
    - `lastDate`: Current UTC timestamp in ISO format (e.g. `2026-12-17T12:00:00Z`) so only items modified after now are posted.
    - `receiverMails`: Semicolon-separated list of at least one recipient email.
@@ -133,7 +133,7 @@ If a new maintainer takes over (or when rotating the GitHub token before it expi
 - **Best practice:** Run bulk Zoplicate merges *after* the daily 13:00 run if someone just imported a brand-new duplicate of a months-old unposted paper from another collection that same morning (otherwise Zotero resets `dateAdded` on the merged record to the older item's date before 13:00).
 
 ### 4. Dry-run testing & unit tests
-- **On GitHub Actions (safe dry-run):** Go to **Actions → Daily Last-Modified Zotero Bot → Run workflow**, check **`test_mode` (`true`)**, and run it (or via CLI: `gh workflow run bot_daily_posting_pyzotero_last_modified.yml -f test_mode=true`). This runs against live Zotero & Drive without posting to Slack/email or overwriting `state_pybot_updated.csv`, and uploads `bot.log` as an artifact so you can inspect the formatted output.
+- **On GitHub Actions (safe dry-run):** Go to **Actions → Daily Last-Modified Zotero Bot → Run workflow**, check **`test_mode` (`true`)**, and run it (or via CLI: `gh workflow run bot_daily_posting_pyzotero_last_modified.yml -f test_mode=true`). This runs against live Zotero & Drive without posting to Slack/email or overwriting the state CSV, and uploads `bot.log` as an artifact so you can inspect the formatted output.
 - **Locally:**
   ```bash
   pip install -r requirements.txt
@@ -153,6 +153,7 @@ If a new maintainer takes over (or when rotating the GitHub token before it expi
     --zotero_api_key YOUR_ZOTERO_API_KEY \
     --zotero_library_id YOUR_ZOTERO_LIBRARY_ID \
     --slack_token YOUR_SLACK_API_KEY \
+    --gmail_sender YOUR_BOT_GMAIL_ADDRESS \
     --gmail_password YOUR_GMAIL_APP_PASSWORD \
     --slack_ids_url YOUR_SLACK_IDS_CSV_URL \
     --test
@@ -163,7 +164,7 @@ If a new maintainer takes over (or when rotating the GitHub token before it expi
 ## Other Tools & Legacy Scripts in This Repository
 
 ### Monthly Zotero PDF Cleanup
-- Script: [`clean_zotero_pdfs.py`](clean_zotero_pdfs.py) · Workflow: [`.github/workflows/monthly_zotero_pdf_cleanup.yml`](.github/workflows/monthly_zotero_pdf_cleanup.yml) (currently disabled; requires `ZOTERO_WRITE_API_KEY`). Cleans up old PDF attachments in Zotero to stay within group storage quota.
+- Script: [`clean_zotero_pdfs.py`](clean_zotero_pdfs.py) · Workflow: [`.github/workflows/monthly_zotero_pdf_cleanup.yml`](.github/workflows/monthly_zotero_pdf_cleanup.yml) (currently disabled; requires `ZOTERO_WRITE_API_KEY` and `ZOTERO_CLEANUP_COLLECTION_ID`). Cleans up old PDF attachments in Zotero to stay within group storage quota.
 
 ### Sciwheel-to-Zotero Migration Tool (2025)
 - Script: [`move_notes_sciwheel_zotero.py`](move_notes_sciwheel_zotero.py). Exports publications and notes/highlights from Sciwheel to RIS (and optional raw JSON) for import into Zotero:
@@ -173,7 +174,7 @@ If a new maintainer takes over (or when rotating the GitHub token before it expi
   ```
 
 ### Legacy F1000 / Sciwheel R Bot (Retired)
-- Scripts: [`bot.R`](bot.R), [`data_dump.R`](data_dump.R), [`sciwheel_stats_process.R`](sciwheel_stats_process.R) · Workflows: `bot_daily_posting.yml`, `bot_monthly_dump.yml` (disabled). Connected the lab's previous F1000/Sciwheel library to Slack prior to the 2025 Zotero migration. Historical R data dumps were copied to [`shared_drive_docs/F1000_bot`](https://drive.google.com/drive/folders/<YOUR_DRIVE_FOLDER_ID>).
+- Scripts: [`bot.R`](bot.R), [`data_dump.R`](data_dump.R), [`sciwheel_stats_process.R`](sciwheel_stats_process.R) · Workflows: `bot_daily_posting.yml`, `bot_monthly_dump.yml` (disabled). Connected the lab's previous F1000/Sciwheel library to Slack prior to the 2025 Zotero migration.
 
 ---
 

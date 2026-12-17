@@ -1188,7 +1188,9 @@ def main():
     parser.add_argument("--slack_token", required=True,
                         help="Slack Bot User OAuth token (with scopes: chat:write, channels:join, users:read)")
     parser.add_argument("--gmail_password", required=True,
-                        help="Password needed to send mails from zotero-bot@example.com")
+                        help="App password needed to send update emails via Gmail SMTP")
+    parser.add_argument("--gmail_sender", default="zotero-bot@example.com",
+                        help="Sender Gmail address used for SMTP authentication")
     parser.add_argument("--slack_ids_url", required=True,
                         help="Link to Google sheets that stores the matching between names and slack user IDs")
     parser.add_argument("--test", action="store_true",
@@ -1308,7 +1310,7 @@ def main():
                 html_email_content = create_html_email(publications_html)
                 plain_text = "----------\n".join([format_publication_for_mail(pub, zot=zot) for pub in new_pubs])
 
-                sender_email = "zotero-bot@example.com"
+                sender_email = args.gmail_sender
                 subject = f"{str(today)} Zotero Update - {channel}"
                 app_password = args.gmail_password
 
